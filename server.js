@@ -1,0 +1,252 @@
+/**
+ * Murshid Store backend — all Supabase access lives here.
+ *
+ * The public website (senori.web.app) must NEVER contain a Supabase key.
+ * The frontend talks only to this API; this server talks to Supabase with
+ * credentials that exist only as Render environment variables.
+ *
+ * Env vars (Render dashboard — never in code):
+ *   SUPABASE_URL        e.g. https://<project-ref>.supabase.co
+ *   SUPABASE_ANON_KEY   Supabase anon key (RLS still applies)
+ *   FIREBASE_API_KEY    Firebase web API key (murshid-store project)
+ *   FIREBASE_PROJECT_ID murshid-store
+ *   OWNER_EMAIL         dbibi698@gmail.com (only this account may read visits)
+ *   ALLOWED_ORIGINS     comma-separated, e.g. https://senori.web.app,https://senori.isroot.in
+ *   PORT                set by Render
+ */
+"use strict";
+
+const express = require("express");
+
+const PORT = Number(process.env.PORT || 3000);
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || "";
+const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || "";
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "murshid-store";
+const OWNER_EMAIL = (process.env.OWNER_EMAIL || "dbibi698@gmail.com").toLowerCase();
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "https://senori.web.app,https://senori.isroot.in")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+
+if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+  console.error("FATAL: SUPABASE_URL and SUPABASE_ANON_KEY env vars are required.");
+  process.exit(1);
+}
+
+const app = express();
+app.disable("x-powered-by");
+app.use(express.json({ limit: "64kb" }));
+
+/* ---------- CORS: only the store's own origins ---------- */
+app.use((req, res, next) => {
+  const origin = req.headers.origin || "";
+  if (ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+
+/* ---------- tiny in-memory rate limit (per IP) ---------- */
+const buckets = new Map();
+function rateLimit(maxPerMin) {
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = req.ip || "unknown";
+    let b = buckets.get(key);
+    if (!b || now - b.windowStart > 60000) { b = { windowStart: now, count: 0 }; buckets.set(key, b); }
+    b.count++;
+    if (b.count > maxPerMin) return res.status(429).json({ error: "Too many requests. Please try again later." });
+    next();
+  };
+}
+
+/* ---------- Supabase REST helper (key never leaves the server) ---------- */
+const SB_HEADERS = {
+  apikey: SUPABASE_ANON_KEY,
+  Authorization: "Bearer " + SUPABASE_ANON_KEY,
+  "Content-Type": "application/json",
+};
+async function sb(path, { method = "GET", body } = {}) {
+  const res = await fetch(SUPABASE_URL + "/rest/v1/" + path, {
+    method,
+    headers: body !== undefined
+      ? { ...SB_HEADERS, Prefer: "return=minimal" }
+      : SB_HEADERS,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    const err = new Error("Database error (HTTP " + res.status + ")");
+    err.status = res.status;
+    err.detail = text.slice(0, 200);
+    throw err;
+  }
+  const t = await res.text();
+  return t ? JSON.parse(t) : null;
+}
+
+/* ---------- small validators ---------- */
+function str(v, max = 500) {
+  if (typeof v !== "string") return "";
+  return v.trim().slice(0, max);
+}
+function dbError(res, e) {
+  console.error("supabase error:", e.message, e.detail || "");
+  return res.status(502).json({ error: "The store database is unavailable right now. Please try again." });
+}
+
+/* ---------- Firebase ID-token check (admin only) ---------- */
+async function verifyOwnerToken(req) {
+  const auth = req.headers.authorization || "";
+  const m = auth.match(/^Bearer\s+(.+)$/);
+  if (!m) return { ok: false, status: 401, error: "Sign-in required." };
+  if (!FIREBASE_API_KEY) return { ok: false, status: 503, error: "Admin verification is not configured." };
+  try {
+    const res = await fetch(
+      "https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=" + FIREBASE_API_KEY,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idToken: m[1] }) },
+    );
+    if (!res.ok) return { ok: false, status: 401, error: "Sign-in expired. Please sign in again." };
+    const data = await res.json();
+    const user = Array.isArray(data.users) ? data.users[0] : null;
+    if (!user || !user.email) return { ok: false, status: 401, error: "Sign-in expired. Please sign in again." };
+    if (user.email.toLowerCase() !== OWNER_EMAIL) return { ok: false, status: 403, error: "Access denied — owner only." };
+    return { ok: true, email: user.email };
+  } catch (e) {
+    console.error("token verify error:", e.message);
+    return { ok: false, status: 502, error: "Could not verify sign-in. Please try again." };
+  }
+}
+
+/* ---------- health ---------- */
+app.get("/health", (req, res) => res.json({ ok: true, service: "murshid-store-backend" }));
+
+/* ---------- apps (public read) ---------- */
+app.get("/api/apps", rateLimit(120), async (req, res) => {
+  try {
+    const id = str(req.query.id, 40);
+    const path = id
+      ? "store_apps?select=*&id=eq." + encodeURIComponent(id) + "&published=eq.true&limit=1"
+      : "store_apps?select=*&published=eq.true&order=created_at.desc";
+    const rows = await sb(path);
+    res.json(Array.isArray(rows) ? rows : []);
+  } catch (e) { return dbError(res, e); }
+});
+
+/* ---------- reviews ---------- */
+app.get("/api/reviews", rateLimit(120), async (req, res) => {
+  try {
+    const pkg = str(req.query.app_package, 200);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 5000);
+    let path;
+    if (pkg) path = "store_reviews?select=*&app_package=eq." + encodeURIComponent(pkg) + "&order=created_at.desc&limit=" + limit;
+    else if (req.query.full === "1") path = "store_reviews?select=*&order=created_at.desc&limit=" + Math.min(limit, 500);
+    else path = "store_reviews?select=app_package,rating&limit=" + limit;
+    const rows = await sb(path);
+    res.json(Array.isArray(rows) ? rows : []);
+  } catch (e) { return dbError(res, e); }
+});
+
+app.post("/api/reviews", rateLimit(30), async (req, res) => {
+  const b = req.body || {};
+  const rating = Number(b.rating);
+  const row = {
+    app_package: str(b.app_package, 200),
+    user_name: str(b.user_name, 100),
+    user_email: str(b.user_email, 200),
+    user_photo: str(b.user_photo, 500),
+    rating: Number.isInteger(rating) ? rating : 0,
+    review_text: str(b.review_text, 2000),
+  };
+  if (!row.app_package) return res.status(400).json({ error: "Missing app." });
+  if (!row.user_name) return res.status(400).json({ error: "Please write your name first." });
+  if (row.rating < 1 || row.rating > 5) return res.status(400).json({ error: "Please tap a star rating first." });
+  if (!row.review_text) return res.status(400).json({ error: "Please write your review first." });
+  try {
+    await sb("store_reviews", { method: "POST", body: row });
+    res.status(201).json({ ok: true });
+  } catch (e) { return dbError(res, e); }
+});
+
+/* ---------- reports ---------- */
+app.post("/api/reports", rateLimit(30), async (req, res) => {
+  const b = req.body || {};
+  const row = {
+    app_package: str(b.app_package, 200),
+    app_name: str(b.app_name, 200),
+    user_email: str(b.user_email, 200),
+    user_name: str(b.user_name, 100),
+    reason: str(b.reason, 200),
+    details: str(b.details, 2000),
+  };
+  if (!row.app_package || !row.reason) return res.status(400).json({ error: "Missing app or reason." });
+  try {
+    await sb("store_reports", { method: "POST", body: row });
+    res.status(201).json({ ok: true });
+  } catch (e) { return dbError(res, e); }
+});
+
+/* ---------- downloads ---------- */
+app.get("/api/downloads", rateLimit(120), async (req, res) => {
+  try {
+    if (req.query.mode === "count") {
+      const rows = await sb("store_downloads?select=app_package&limit=5000");
+      return res.json(Array.isArray(rows) ? rows : []);
+    }
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+    const rows = await sb("store_downloads?select=*&order=downloaded_at.desc&limit=" + limit);
+    res.json(Array.isArray(rows) ? rows : []);
+  } catch (e) { return dbError(res, e); }
+});
+
+app.post("/api/downloads", rateLimit(60), async (req, res) => {
+  const b = req.body || {};
+  const row = {
+    app_package: str(b.app_package, 200),
+    app_name: str(b.app_name, 200),
+    user_email: str(b.user_email, 200),
+    user_name: str(b.user_name, 100),
+  };
+  if (!row.app_package) return res.status(400).json({ error: "Missing app." });
+  try {
+    await sb("store_downloads", { method: "POST", body: row });
+    res.status(201).json({ ok: true });
+  } catch (e) { return dbError(res, e); }
+});
+
+/* ---------- visits ---------- */
+app.post("/api/visits", rateLimit(60), async (req, res) => {
+  const b = req.body || {};
+  const row = {
+    page: str(b.page, 500),
+    device: str(b.device, 50),
+    browser: str(b.browser, 50),
+    referrer: str(b.referrer, 1000),
+  };
+  if (!row.page) return res.status(400).json({ error: "Missing page." });
+  try {
+    await sb("store_visits", { method: "POST", body: row });
+    res.status(201).json({ ok: true });
+  } catch (e) { return dbError(res, e); }
+});
+
+/* Admin only: Firebase ID token + owner email. */
+app.get("/api/visits", rateLimit(60), async (req, res) => {
+  const auth = await verifyOwnerToken(req);
+  if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
+  try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+    const rows = await sb("store_visits?select=*&order=created_at.desc&limit=" + limit);
+    res.json(Array.isArray(rows) ? rows : []);
+  } catch (e) { return dbError(res, e); }
+});
+
+/* ---------- fallback ---------- */
+app.use((req, res) => res.status(404).json({ error: "Not found." }));
+
+app.listen(PORT, () => {
+  console.log("murshid-store-backend listening on port " + PORT + " (project " + FIREBASE_PROJECT_ID + ")");
+});
