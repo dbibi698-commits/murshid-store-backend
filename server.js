@@ -11,12 +11,17 @@
  *   FIREBASE_API_KEY    Firebase web API key (murshid-store project)
  *   FIREBASE_PROJECT_ID murshid-store
  *   OWNER_EMAIL         dbibi698@gmail.com (only this account may read visits)
+ *   HMS_ACCESS_KEY      100ms App Access Key (Developer section, dashboard.100ms.live)
+ *   HMS_SECRET          100ms App Secret — never in code, Render env only
+ *   HMS_TEMPLATE_ID     100ms Live Streaming template ID (dashboard Templates)
+ *   HMS_ROOM_ID         optional: reuse one 100ms room; empty = create on demand
  *   ALLOWED_ORIGINS     comma-separated, e.g. https://senori.web.app,https://senori.isroot.in
  *   PORT                set by Render
  */
 "use strict";
 
 const express = require("express");
+const crypto = require("crypto");
 
 const PORT = Number(process.env.PORT || 3000);
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
@@ -24,6 +29,10 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || "";
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || "";
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "murshid-store";
 const OWNER_EMAIL = (process.env.OWNER_EMAIL || "dbibi698@gmail.com").toLowerCase();
+const HMS_ACCESS_KEY = process.env.HMS_ACCESS_KEY || "";
+const HMS_SECRET = process.env.HMS_SECRET || "";
+const HMS_TEMPLATE_ID = process.env.HMS_TEMPLATE_ID || "";
+const HMS_ROOM_ID_ENV = process.env.HMS_ROOM_ID || "";
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "https://senori.web.app,https://senori.isroot.in")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -244,9 +253,125 @@ app.get("/api/visits", rateLimit(60), async (req, res) => {
   } catch (e) { return dbError(res, e); }
 });
 
+
+/* ---------- 100ms live streaming (keys in Render env vars only) ----------
+   The website's Live section talks to 100ms through these two endpoints.
+   The App Access Key + App Secret never leave this server: the server
+   mints a short-lived management token (JWT, HS256) and uses it to create
+   the room and fetch per-role room codes. The browser only ever receives
+   a room code, which it exchanges for a join token via the 100ms SDK.
+   Env vars (Render dashboard — never in code):
+     HMS_ACCESS_KEY   100ms App Access Key
+     HMS_SECRET       100ms App Secret
+     HMS_TEMPLATE_ID  100ms "Live Streaming" template ID (broadcaster + hls-viewer roles)
+     HMS_ROOM_ID      optional: pin one room; empty = create "senori-live" on demand
+   Free plan (100ms, no card): 10,000 live streaming minutes/month. */
+const HMS_API = "https://api.100ms.live/v2";
+const HMS_ROLE_NAMES = { broadcaster: ["broadcaster", "host"], viewer: ["hls-viewer", "viewer", "guest"] };
+let hmsRoomIdCache = HMS_ROOM_ID_ENV || null;
+let hmsCodesCache = null; /* { roomId, codes, at } */
+function b64url(buf) { return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+function hmsManagementToken() {
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = b64url(JSON.stringify({
+    access_key: HMS_ACCESS_KEY, type: "management", version: 2,
+    jti: "senori-" + now + "-" + Math.random().toString(36).slice(2, 10),
+    iat: now, exp: now + 86400, nbf: now,
+  }));
+  const sig = crypto.createHmac("sha256", HMS_SECRET).update(header + "." + payload).digest();
+  return header + "." + payload + "." + b64url(sig);
+}
+async function hmsFetch(path, { method = "GET", body } = {}) {
+  const res = await fetch(HMS_API + path, {
+    method,
+    headers: { Authorization: "Bearer " + hmsManagementToken(), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let j = null;
+  try { j = JSON.parse(text); } catch (e) {}
+  if (!res.ok) {
+    const err = new Error("100ms error (HTTP " + res.status + ")");
+    err.status = res.status;
+    err.detail = (j && j.message) || text.slice(0, 200);
+    throw err;
+  }
+  return j;
+}
+async function ensureHmsRoom() {
+  if (hmsRoomIdCache) return hmsRoomIdCache;
+  const body = { name: "senori-live", description: "Senori (Murshid Store) live room", region: "in" };
+  if (HMS_TEMPLATE_ID) body.template_id = HMS_TEMPLATE_ID;
+  const room = await hmsFetch("/rooms", { method: "POST", body });
+  hmsRoomIdCache = room.id;
+  return room.id;
+}
+async function hmsRoomCode(roomId, role) {
+  const now = Date.now();
+  if (hmsCodesCache && hmsCodesCache.roomId === roomId && now - hmsCodesCache.at < 3600000) {
+    const hit = hmsCodesCache.codes.find((c) => c.role === role && c.enabled !== false);
+    if (hit) return hit.code;
+  }
+  let data = await hmsFetch("/room-codes/room/" + encodeURIComponent(roomId));
+  let codes = Array.isArray(data) ? data : (Array.isArray(data && data.data) ? data.data : []);
+  if (!codes.length) {
+    await hmsFetch("/room-codes/room/" + encodeURIComponent(roomId), { method: "POST", body: {} });
+    data = await hmsFetch("/room-codes/room/" + encodeURIComponent(roomId));
+    codes = Array.isArray(data) ? data : (Array.isArray(data && data.data) ? data.data : []);
+  }
+  hmsCodesCache = { roomId, codes, at: now };
+  const hit = codes.find((c) => c.role === role && c.enabled !== false);
+  return hit ? hit.code : null;
+}
+
+/* Is live streaming configured, and is a stream live right now? */
+app.get("/api/live/status", rateLimit(60), async (req, res) => {
+  const configured = !!(HMS_ACCESS_KEY && HMS_SECRET);
+  if (!configured) return res.json({ configured: false, live: false, roomId: null });
+  let live = false;
+  const roomId = HMS_ROOM_ID_ENV || hmsRoomIdCache;
+  try {
+    if (roomId) {
+      const s = await hmsFetch("/sessions?room_id=" + encodeURIComponent(roomId) + "&active=true");
+      const list = Array.isArray(s) ? s : (Array.isArray(s && s.data) ? s.data : []);
+      live = list.length > 0;
+    }
+  } catch (e) { /* status degrades to "not live" rather than failing */ }
+  res.json({ configured: true, live, roomId: roomId || null });
+});
+
+/* Join code for the live room. Viewers: anyone. Broadcaster: owner only. */
+app.post("/api/live/token", rateLimit(30), async (req, res) => {
+  const b = req.body || {};
+  const role = str(b.role, 20) === "broadcaster" ? "broadcaster" : "viewer";
+  const userName = str(b.user_name || b.userName, 100) || (role === "broadcaster" ? "AIGALAXY" : "Guest");
+  if (!(HMS_ACCESS_KEY && HMS_SECRET)) {
+    return res.status(503).json({ error: "Live streaming is not set up yet. The owner needs to add the 100ms keys (HMS_ACCESS_KEY, HMS_SECRET, HMS_TEMPLATE_ID) to the backend." });
+  }
+  if (role === "broadcaster") {
+    const auth = await verifyOwnerToken(req);
+    if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
+  }
+  try {
+    const roomId = await ensureHmsRoom();
+    let code = null, usedRole = null;
+    for (const r of HMS_ROLE_NAMES[role]) {
+      code = await hmsRoomCode(roomId, r);
+      if (code) { usedRole = r; break; }
+    }
+    if (!code) return res.status(502).json({ error: "No join code found for this live room. Check the 100ms template roles." });
+    res.json({ roomCode: code, roomId, role: usedRole });
+  } catch (e) {
+    console.error("live token error:", e.message, e.detail || "");
+    return res.status(502).json({ error: "Could not start the live room. Please try again." });
+  }
+});
+
 /* ---------- fallback ---------- */
 app.use((req, res) => res.status(404).json({ error: "Not found." }));
 
 app.listen(PORT, () => {
   console.log("murshid-store-backend listening on port " + PORT + " (project " + FIREBASE_PROJECT_ID + ")");
 });
+
