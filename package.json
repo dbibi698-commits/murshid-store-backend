@@ -1,1 +1,17 @@
-{"dependencies":{"express":"^4.19.2"},"description":"Backend API for Murshid Store (senori.web.app) — all Supabase access lives here so no API keys ship in the frontend.","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"murshid-store-backend","scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "dependencies": {
+    "express": "^4.19.2",
+    "@simplewebauthn/server": "^14.2.0"
+  },
+  "description": "Backend API for Murshid Store (senori.web.app) \u2014 all Supabase access lives here so no API keys ship in the frontend.",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "main": "server.js",
+  "name": "murshid-store-backend",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "1.0.0"
+}

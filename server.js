@@ -368,6 +368,219 @@ app.post("/api/live/token", rateLimit(30), async (req, res) => {
   }
 });
 
+
+/* ---------- fingerprint login (WebAuthn / passkey) ----------
+   Real biometric auth: the phone's own fingerprint sensor verifies the
+   user (platform authenticator, userVerification required); only a public
+   key is stored server-side, biometric data never leaves the device.
+   Approach follows ez-fingerprint (@simplewebauthn/server).
+   UX: register = email + fingerprint (discoverable credential);
+       login = fingerprint only, no email — account auto-detected from
+       the credential the device returns.
+   Credential storage: insert-only rows in the existing store_reports
+   table (reason=fingerprint_credential, details=JSON public key data);
+   latest row per credential wins (counter updates). No new table needed. */
+const {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+} = require("@simplewebauthn/server");
+
+const FP_RP_NAME = "Senori";
+const FP_RP_ID = "senori.web.app";
+const FP_ORIGIN = "https://senori.web.app";
+const fpChallenges = new Map(); // challenge -> {email, userHandle, expires}
+function fpSaveChallenge(challenge, data) {
+  const now = Date.now();
+  for (const [k, v] of fpChallenges) if (v.expires < now) fpChallenges.delete(k);
+  fpChallenges.set(challenge, { ...data, expires: now + 5 * 60 * 1000 });
+}
+function fpTakeChallenge(challenge) {
+  const v = fpChallenges.get(challenge);
+  if (v) fpChallenges.delete(challenge);
+  return v && v.expires > Date.now() ? v : null;
+}
+async function fpLoadCredentials() {
+  const rows = await sb(
+    "store_reports?select=*&reason=eq.fingerprint_credential&order=created_at.desc&limit=1000",
+  );
+  const byId = new Map();
+  for (const r of Array.isArray(rows) ? rows : []) {
+    try {
+      const d = JSON.parse(r.details || "{}");
+      if (d.credentialId && !byId.has(d.credentialId)) {
+        byId.set(d.credentialId, { email: (r.user_email || "").toLowerCase(), ...d });
+      }
+    } catch (e) { /* skip malformed row */ }
+  }
+  return [...byId.values()];
+}
+async function fpSaveCredential(email, cred) {
+  await sb("store_reports", {
+    method: "POST",
+    body: {
+      app_package: "senori.fingerprint",
+      app_name: "Fingerprint credential",
+      user_email: email,
+      user_name: "",
+      reason: "fingerprint_credential",
+      details: JSON.stringify(cred),
+    },
+  });
+}
+function fpSessionToken(email) {
+  const payload = b64url(JSON.stringify({ email, exp: Math.floor(Date.now() / 1000) + 30 * 86400 }));
+  const sig = crypto.createHmac("sha256", SUPABASE_ANON_KEY).update("fp." + payload).digest();
+  return payload + "." + b64url(sig);
+}
+function fpEmail(v) {
+  const e = str(v, 200).toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : "";
+}
+
+/* Register step 1: email in, challenge options out.
+   If the email already has a fingerprint account, say so. */
+app.post("/api/fingerprint/register/start", rateLimit(30), async (req, res) => {
+  const email = fpEmail((req.body || {}).email);
+  if (!email) return res.status(400).json({ error: "Please enter a valid email first." });
+  try {
+    const creds = await fpLoadCredentials();
+    if (creds.some((c) => c.email === email)) {
+      return res.status(409).json({ error: "Already account ache — this email is already registered with fingerprint. Please login with your fingerprint." });
+    }
+    const userHandle = crypto.randomBytes(32);
+    const options = await generateRegistrationOptions({
+      rpName: FP_RP_NAME,
+      rpID: FP_RP_ID,
+      userName: email,
+      userDisplayName: email,
+      userID: userHandle,
+      attestationType: "none",
+      authenticatorSelection: {
+        authenticatorAttachment: "platform",
+        residentKey: "required",
+        userVerification: "required",
+      },
+    });
+    fpSaveChallenge(options.challenge, { email, userHandle: b64url(userHandle) });
+    res.json(options);
+  } catch (e) {
+    console.error("fp register/start error:", e.message);
+    return res.status(502).json({ error: "Fingerprint register could not start. Please try again." });
+  }
+});
+
+/* Register step 2: verify the device attestation, store public key. */
+app.post("/api/fingerprint/register/finish", rateLimit(30), async (req, res) => {
+  const response = (req.body || {}).response;
+  if (!response || !response.response || !response.response.clientDataJSON) {
+    return res.status(400).json({ error: "Missing fingerprint response." });
+  }
+  let challenge = "";
+  try {
+    challenge = JSON.parse(Buffer.from(response.response.clientDataJSON, "base64url").toString()).challenge || "";
+  } catch (e) { /* handled below */ }
+  const pending = fpTakeChallenge(challenge);
+  if (!pending || !pending.email) {
+    return res.status(400).json({ error: "Fingerprint session expired. Please try again." });
+  }
+  try {
+    const creds = await fpLoadCredentials();
+    if (creds.some((c) => c.email === pending.email)) {
+      return res.status(409).json({ error: "Already account ache — this email is already registered with fingerprint. Please login with your fingerprint." });
+    }
+    const verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: challenge,
+      expectedOrigin: FP_ORIGIN,
+      expectedRPID: FP_RP_ID,
+      requireUserVerification: true,
+    });
+    if (!verification.verified || !verification.registrationInfo) {
+      return res.status(400).json({ error: "Fingerprint could not be verified. Please try again." });
+    }
+    const cred = verification.registrationInfo.credential;
+    await fpSaveCredential(pending.email, {
+      credentialId: cred.id,
+      publicKey: b64url(cred.publicKey),
+      counter: cred.counter,
+      transports: cred.transports || response.response.transports || [],
+      userHandle: pending.userHandle,
+    });
+    res.json({ ok: true, email: pending.email, token: fpSessionToken(pending.email) });
+  } catch (e) {
+    console.error("fp register/finish error:", e.message);
+    return res.status(400).json({ error: "Fingerprint register failed. Please try again." });
+  }
+});
+
+/* Login step 1: NO email — discoverable credential, device picks account. */
+app.post("/api/fingerprint/login/start", rateLimit(30), async (req, res) => {
+  try {
+    const options = await generateAuthenticationOptions({
+      rpID: FP_RP_ID,
+      userVerification: "required",
+      allowCredentials: [],
+    });
+    fpSaveChallenge(options.challenge, {});
+    res.json(options);
+  } catch (e) {
+    console.error("fp login/start error:", e.message);
+    return res.status(502).json({ error: "Fingerprint login could not start. Please try again." });
+  }
+});
+
+/* Login step 2: resolve account from credential ID, verify signature. */
+app.post("/api/fingerprint/login/finish", rateLimit(30), async (req, res) => {
+  const response = (req.body || {}).response;
+  if (!response || !response.id || !response.response || !response.response.clientDataJSON) {
+    return res.status(400).json({ error: "Missing fingerprint response." });
+  }
+  let challenge = "";
+  try {
+    challenge = JSON.parse(Buffer.from(response.response.clientDataJSON, "base64url").toString()).challenge || "";
+  } catch (e) { /* handled below */ }
+  if (!fpTakeChallenge(challenge)) {
+    return res.status(400).json({ error: "Fingerprint session expired. Please try again." });
+  }
+  try {
+    const creds = await fpLoadCredentials();
+    const cred = creds.find((c) => c.credentialId === response.id);
+    if (!cred) {
+      return res.status(404).json({ error: "No fingerprint account found on this device. Please register first." });
+    }
+    const verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: challenge,
+      expectedOrigin: FP_ORIGIN,
+      expectedRPID: FP_RP_ID,
+      requireUserVerification: true,
+      credential: {
+        id: cred.credentialId,
+        publicKey: Buffer.from(cred.publicKey, "base64url"),
+        counter: cred.counter || 0,
+        transports: cred.transports || [],
+      },
+    });
+    if (!verification.verified) {
+      return res.status(401).json({ error: "Fingerprint could not be verified. Please try again." });
+    }
+    /* Persist the new signature counter (insert-only, latest row wins). */
+    fpSaveCredential(cred.email, {
+      credentialId: cred.credentialId,
+      publicKey: cred.publicKey,
+      counter: verification.authenticationInfo.newCounter,
+      transports: cred.transports || [],
+      userHandle: cred.userHandle || "",
+    }).catch((e) => console.error("fp counter save error:", e.message));
+    res.json({ ok: true, email: cred.email, token: fpSessionToken(cred.email) });
+  } catch (e) {
+    console.error("fp login/finish error:", e.message);
+    return res.status(401).json({ error: "Fingerprint login failed. Please try again." });
+  }
+});
+
 /* ---------- fallback ---------- */
 app.use((req, res) => res.status(404).json({ error: "Not found." }));
 
