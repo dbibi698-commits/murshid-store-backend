@@ -20,6 +20,8 @@
  *                       (developer file uploads; Render env only, never code)
  *   GITHUB_OWNER        default dbibi698-commits
  *   GITHUB_APK_REPO     default murshid-store-apks-2
+ *   OWNER_ADMIN_KEY     private owner key for Murshid's own Admin APK
+ *                       (no-login owner access; Render env only)
  *   PORT                set by Render
  */
 "use strict";
@@ -43,6 +45,7 @@ const HMS_ROOM_ID_ENV = process.env.HMS_ROOM_ID || "";
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN || "";
 const GITHUB_OWNER = process.env.GITHUB_OWNER || "dbibi698-commits";
 const GITHUB_APK_REPO = process.env.GITHUB_APK_REPO || "murshid-store-apks-2";
+const OWNER_ADMIN_KEY = process.env.OWNER_ADMIN_KEY || "";
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "https://senori.web.app,https://senori.isroot.in")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -63,7 +66,7 @@ app.use((req, res, next) => {
     res.setHeader("Vary", "Origin");
   }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Owner-Key");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
@@ -119,6 +122,13 @@ function dbError(res, e) {
 
 /* ---------- Firebase ID-token check (admin only) ---------- */
 async function verifyOwnerToken(req) {
+  const ownerKey = req.headers["x-owner-key"] || "";
+  if (OWNER_ADMIN_KEY && ownerKey) {
+    const a = Buffer.from(String(ownerKey));
+    const b = Buffer.from(OWNER_ADMIN_KEY);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return { ok: true, email: OWNER_EMAIL };
+    return { ok: false, status: 401, error: "Owner key is wrong." };
+  }
   const auth = req.headers.authorization || "";
   const m = auth.match(/^Bearer\s+(.+)$/);
   if (!m) return { ok: false, status: 401, error: "Sign-in required." };
