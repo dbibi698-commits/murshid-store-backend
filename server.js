@@ -721,13 +721,52 @@ async function ghUploadToGitHub(kind, filePath, filename, size) {
   if (!put.ok) throw new Error("GitHub file upload failed (HTTP " + put.status + ")");
   return `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_APK_REPO}/main/${repoPath}`;
 }
+/* Token-free storage fallback: file bytes are kept as base64 chunks in
+   insert-only store_reports rows (reason=developer_file_chunk) and served
+   back by GET /api/developer/file/<id>/<filename>. Used automatically when
+   no GITHUB_TOKEN is configured, so uploads work with zero owner setup. */
+const DEV_STORE_CHUNK = 3 * 1024 * 1024;
+async function devStoreInSupabase(kind, filePath, filename, size, email) {
+  const fileId = crypto.randomUUID();
+  const data = fs.readFileSync(filePath);
+  const total = Math.max(1, Math.ceil(data.length / DEV_STORE_CHUNK));
+  for (let i = 0; i < total; i++) {
+    const slice = data.subarray(i * DEV_STORE_CHUNK, (i + 1) * DEV_STORE_CHUNK);
+    await sb("store_reports", { method: "POST", body: {
+      app_package: fileId, app_name: filename, user_email: email || "", user_name: "",
+      reason: "developer_file_chunk",
+      details: JSON.stringify({ file_id: fileId, kind, filename, size, idx: i, total, data: slice.toString("base64") }),
+    }});
+  }
+  return "https://murshid-store-backend.onrender.com/api/developer/file/" + fileId + "/" + encodeURIComponent(filename);
+}
+app.get("/api/developer/file/:id/:filename", rateLimit(120), async (req, res) => {
+  try {
+    const id = str(req.params.id, 80);
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(404).json({ error: "File not found." });
+    const rows = await sb("store_reports?select=details&reason=eq.developer_file_chunk&app_package=eq." +
+      encodeURIComponent(id) + "&order=created_at.asc&limit=200");
+    if (!Array.isArray(rows) || !rows.length) return res.status(404).json({ error: "File not found." });
+    const chunks = rows.map((r) => { try { return JSON.parse(r.details || "{}"); } catch (e) { return null; } })
+      .filter(Boolean).sort((a, b) => a.idx - b.idx);
+    if (!chunks.length || chunks.length !== chunks[0].total)
+      return res.status(404).json({ error: "File not found." });
+    const filename = devSanitizeName(chunks[0].filename || "file");
+    const ext = (filename.split(".").pop() || "").toLowerCase();
+    const types = { apk: "application/vnd.android.package-archive", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp" };
+    res.setHeader("Content-Type", types[ext] || "application/octet-stream");
+    res.setHeader("Content-Length", String(chunks[0].size));
+    res.setHeader("Content-Disposition", (ext === "apk" ? "attachment" : "inline") + "; filename=\"" + filename + "\"");
+    for (const c of chunks) res.write(Buffer.from(c.data, "base64"));
+    res.end();
+  } catch (e) { return dbError(res, e); }
+});
 app.get("/api/developer/upload-status", rateLimit(60), (req, res) => {
-  res.json({ configured: Boolean(GITHUB_TOKEN), limits_mb: { apk: 200, icon: 5, preview: 10 }, chunk_mb: 8 });
+  res.json({ configured: true, storage: GITHUB_TOKEN ? "github" : "server", limits_mb: { apk: 200, icon: 5, preview: 10 }, chunk_mb: 8 });
 });
 app.post("/api/developer/upload/start", rateLimit(60), async (req, res) => {
   const auth = await verifyAnyUser(req);
   if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
-  if (!GITHUB_TOKEN) return res.status(503).json({ error: "File upload is not set up on the server yet. Please tell the store owner." });
   const b = req.body || {};
   const kind = str(b.kind, 20);
   const size = Number(b.size) || 0;
@@ -775,7 +814,9 @@ app.post("/api/developer/upload/finish", rateLimit(60), async (req, res) => {
       const webp = head.toString("ascii", 0, 4) === "RIFF" && head.toString("ascii", 8, 12) === "WEBP";
       if (!png && !jpg && !webp) return res.status(400).json({ error: "That file is not a real PNG/JPG/WebP image." });
     }
-    const url = await ghUploadToGitHub(u.kind, u.path, u.filename, u.size);
+    const url = GITHUB_TOKEN
+      ? await ghUploadToGitHub(u.kind, u.path, u.filename, u.size)
+      : await devStoreInSupabase(u.kind, u.path, u.filename, u.size, auth.email);
     res.json({ ok: true, url, size: u.size });
   } catch (e) {
     console.error("dev upload finish error:", e.message);
@@ -786,6 +827,7 @@ app.post("/api/developer/upload/finish", rateLimit(60), async (req, res) => {
 });
 function devUploadedUrl(v, kind) {
   const u = str(v, 600);
+  if (/^https:\/\/murshid-store-backend\.onrender\.com\/api\/developer\/file\/[0-9a-f-]{36}\/[^\s]+$/i.test(u)) return u;
   const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (kind === "apk")
     return new RegExp("^https://github\\.com/" + esc(GITHUB_OWNER) + "/" + esc(GITHUB_APK_REPO) + "/releases/download/dev-uploads/[^\\s]+$").test(u) ? u : "";
