@@ -581,6 +581,139 @@ app.post("/api/fingerprint/login/finish", rateLimit(30), async (req, res) => {
   }
 });
 
+
+/* ---------- developer system ----------
+   Developers sign in (Firebase email/Google, or fingerprint session),
+   submit an app for review, and the owner approves/rejects from the
+   admin panel. Storage reuses the insert-only store_reports table
+   (reason=developer_submission / developer_status, details=JSON),
+   same pattern as fingerprint credentials — no new table needed.
+   Approve INSERTs a new store_apps row; nothing is ever PATCHed. */
+function b64urlDecode(v){ return Buffer.from(String(v).replace(/-/g,"+").replace(/_/g,"/"),"base64"); }
+function verifyFpToken(token){
+  try{
+    const parts=String(token).split("."); if(parts.length!==2) return null;
+    const sig=crypto.createHmac("sha256",SUPABASE_ANON_KEY).update("fp."+parts[0]).digest();
+    const given=b64urlDecode(parts[1]);
+    if(given.length!==sig.length || !crypto.timingSafeEqual(given,sig)) return null;
+    const data=JSON.parse(b64urlDecode(parts[0]).toString("utf8"));
+    if(!data.email || data.exp < Math.floor(Date.now()/1000)) return null;
+    return { email:String(data.email).toLowerCase(), name:"" };
+  }catch(e){ return null; }
+}
+async function verifyAnyUser(req){
+  const m=(req.headers.authorization||"").match(/^Bearer\s+(.+)$/);
+  if(!m) return {ok:false,status:401,error:"Sign-in required."};
+  const fp=verifyFpToken(m[1]);
+  if(fp) return {ok:true,...fp};
+  if(!FIREBASE_API_KEY) return {ok:false,status:503,error:"Sign-in verification is not configured."};
+  try{
+    const res=await fetch("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key="+FIREBASE_API_KEY,
+      {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idToken:m[1]})});
+    if(!res.ok) return {ok:false,status:401,error:"Sign-in expired. Please sign in again."};
+    const data=await res.json();
+    const user=Array.isArray(data.users)?data.users[0]:null;
+    if(!user||!user.email) return {ok:false,status:401,error:"Sign-in expired. Please sign in again."};
+    return {ok:true,email:user.email.toLowerCase(),name:user.displayName||""};
+  }catch(e){ return {ok:false,status:502,error:"Could not verify sign-in. Please try again."}; }
+}
+const DEV_CATEGORIES=["Games","Social","Tools","Video","Music","Education","Business","Health","Shopping","Apps","Other"];
+function devUrl(v){ const u=str(v,500); return /^https?:\/\/[^\s]+$/i.test(u)?u:""; }
+async function devLoadAll(){
+  const rows=await sb("store_reports?select=*&reason=in.(developer_submission,developer_status)&order=created_at.desc&limit=1000");
+  const subs=new Map(), status=new Map();
+  for(const r of Array.isArray(rows)?rows:[]){
+    try{
+      const d=JSON.parse(r.details||"{}");
+      if(r.reason==="developer_submission" && d.id && !subs.has(d.id))
+        subs.set(d.id,{...d,developer_email:(r.user_email||"").toLowerCase(),developer_name:r.user_name||"",submitted_at:r.created_at,status:"pending"});
+      if(r.reason==="developer_status" && d.submission_id && !status.has(d.submission_id))
+        status.set(d.submission_id,d);
+    }catch(e){}
+  }
+  for(const [id,st] of status){ const sub=subs.get(id); if(sub){ sub.status=st.status||sub.status; sub.status_note=st.note||""; if(st.app_id) sub.app_id=st.app_id; } }
+  return [...subs.values()];
+}
+app.post("/api/developer/submit", rateLimit(20), async (req,res)=>{
+  const auth=await verifyAnyUser(req);
+  if(!auth.ok) return res.status(auth.status).json({error:auth.error});
+  const b=req.body||{};
+  const sub={
+    id:crypto.randomUUID(),
+    name:str(b.name,80), package_name:str(b.package_name,200), version:str(b.version,40),
+    category:DEV_CATEGORIES.includes(str(b.category,40))?str(b.category,40):"Other",
+    description:str(b.description,800), size_text:str(b.size_text,30),
+    icon_url:devUrl(b.icon_url), apk_url:devUrl(b.apk_url),
+    screenshots:Array.isArray(b.screenshots)?b.screenshots.map(devUrl).filter(Boolean).slice(0,3):[],
+  };
+  if(!sub.name) return res.status(400).json({error:"App name is required."});
+  if(!/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(sub.package_name))
+    return res.status(400).json({error:"Package name looks wrong (example: com.yourname.app)."});
+  if(!sub.version) return res.status(400).json({error:"Version is required."});
+  if(!sub.apk_url) return res.status(400).json({error:"APK download link (https) is required."});
+  if(!sub.description) return res.status(400).json({error:"Description is required."});
+  try{
+    await sb("store_reports",{method:"POST",body:{
+      app_package:sub.package_name, app_name:sub.name,
+      user_email:auth.email, user_name:str(b.developer_name,100)||auth.name||"",
+      reason:"developer_submission", details:JSON.stringify(sub),
+    }});
+    res.status(201).json({ok:true,id:sub.id,status:"pending"});
+  }catch(e){ return dbError(res,e); }
+});
+app.get("/api/developer/my", rateLimit(60), async (req,res)=>{
+  const auth=await verifyAnyUser(req);
+  if(!auth.ok) return res.status(auth.status).json({error:auth.error});
+  try{
+    const all=await devLoadAll();
+    res.json(all.filter(x=>x.developer_email===auth.email));
+  }catch(e){ return dbError(res,e); }
+});
+app.get("/api/developer/requests", rateLimit(60), async (req,res)=>{
+  const auth=await verifyOwnerToken(req);
+  if(!auth.ok) return res.status(auth.status).json({error:auth.error});
+  try{ res.json(await devLoadAll()); }catch(e){ return dbError(res,e); }
+});
+app.post("/api/developer/approve", rateLimit(30), async (req,res)=>{
+  const auth=await verifyOwnerToken(req);
+  if(!auth.ok) return res.status(auth.status).json({error:auth.error});
+  const id=str((req.body||{}).id,80);
+  try{
+    const sub=(await devLoadAll()).find(x=>x.id===id);
+    if(!sub) return res.status(404).json({error:"Submission not found."});
+    if(sub.status==="approved") return res.json({ok:true,status:"approved",app_id:sub.app_id||null});
+    if(sub.status==="rejected") return res.status(409).json({error:"This submission was already rejected."});
+    await sb("store_apps",{method:"POST",body:{
+      name:sub.name, package_name:sub.package_name, version:sub.version, version_code:0,
+      size_text:sub.size_text||"", category:sub.category, description:sub.description,
+      policy_text:"", icon_url:sub.icon_url||"", apk_url:sub.apk_url, published:true,
+    }});
+    await sb("store_reports",{method:"POST",body:{
+      app_package:sub.package_name, app_name:sub.name, user_email:sub.developer_email,
+      user_name:sub.developer_name||"", reason:"developer_status",
+      details:JSON.stringify({submission_id:id,status:"approved"}),
+    }});
+    res.json({ok:true,status:"approved"});
+  }catch(e){ return dbError(res,e); }
+});
+app.post("/api/developer/reject", rateLimit(30), async (req,res)=>{
+  const auth=await verifyOwnerToken(req);
+  if(!auth.ok) return res.status(auth.status).json({error:auth.error});
+  const id=str((req.body||{}).id,80);
+  const note=str((req.body||{}).note,300);
+  try{
+    const sub=(await devLoadAll()).find(x=>x.id===id);
+    if(!sub) return res.status(404).json({error:"Submission not found."});
+    if(sub.status!=="pending") return res.status(409).json({error:"Already "+sub.status+"."});
+    await sb("store_reports",{method:"POST",body:{
+      app_package:sub.package_name, app_name:sub.name, user_email:sub.developer_email,
+      user_name:sub.developer_name||"", reason:"developer_status",
+      details:JSON.stringify({submission_id:id,status:"rejected",note}),
+    }});
+    res.json({ok:true,status:"rejected"});
+  }catch(e){ return dbError(res,e); }
+});
+
 /* ---------- fallback ---------- */
 app.use((req, res) => res.status(404).json({ error: "Not found." }));
 
