@@ -16,12 +16,19 @@
  *   HMS_TEMPLATE_ID     100ms Live Streaming template ID (dashboard Templates)
  *   HMS_ROOM_ID         optional: reuse one 100ms room; empty = create on demand
  *   ALLOWED_ORIGINS     comma-separated, e.g. https://senori.web.app,https://senori.isroot.in
+ *   GITHUB_TOKEN        GitHub token with contents write on the APK repo
+ *                       (developer file uploads; Render env only, never code)
+ *   GITHUB_OWNER        default dbibi698-commits
+ *   GITHUB_APK_REPO     default murshid-store-apks-2
  *   PORT                set by Render
  */
 "use strict";
 
 const express = require("express");
 const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 
 const PORT = Number(process.env.PORT || 3000);
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
@@ -33,6 +40,9 @@ const HMS_ACCESS_KEY = process.env.HMS_ACCESS_KEY || "";
 const HMS_SECRET = process.env.HMS_SECRET || "";
 const HMS_TEMPLATE_ID = process.env.HMS_TEMPLATE_ID || "";
 const HMS_ROOM_ID_ENV = process.env.HMS_ROOM_ID || "";
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN || "";
+const GITHUB_OWNER = process.env.GITHUB_OWNER || "dbibi698-commits";
+const GITHUB_APK_REPO = process.env.GITHUB_APK_REPO || "murshid-store-apks-2";
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "https://senori.web.app,https://senori.isroot.in")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -634,6 +644,143 @@ async function devLoadAll(){
   for(const [id,st] of status){ const sub=subs.get(id); if(sub){ sub.status=st.status||sub.status; sub.status_note=st.note||""; if(st.app_id) sub.app_id=st.app_id; } }
   return [...subs.values()];
 }
+/* ---------- developer direct file upload ----------
+   NO link-based submission: developers upload the actual files.
+   Chunked upload (8 MB chunks) to a temp file, then the server —
+   never the browser — pushes to GitHub with GITHUB_TOKEN from env:
+   APK -> Release asset in GITHUB_APK_REPO (tag dev-uploads),
+   icon/previews -> repo files under developer-uploads/.
+   Limits: APK 200 MB, icon 5 MB, preview 10 MB each. */
+const DEV_UPLOAD_LIMITS = { apk: 200 * 1024 * 1024, icon: 5 * 1024 * 1024, preview: 10 * 1024 * 1024 };
+const DEV_CHUNK = 8 * 1024 * 1024;
+const devUploads = new Map();
+function devSanitizeName(n) {
+  return String(n || "file").replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "file";
+}
+async function ghApi(apiPath, opts = {}) {
+  const res = await fetch("https://api.github.com" + apiPath, {
+    method: opts.method || "GET",
+    headers: {
+      Authorization: "Bearer " + GITHUB_TOKEN,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "murshid-store-backend",
+      ...(opts.body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const t = await res.text();
+  let j = null; try { j = t ? JSON.parse(t) : null; } catch (e) {}
+  return { status: res.status, ok: res.ok, json: j };
+}
+async function ghUploadToGitHub(kind, filePath, filename, size) {
+  const uniq = crypto.randomBytes(6).toString("hex") + "-" + devSanitizeName(filename);
+  if (kind === "apk") {
+    let rel = await ghApi(`/repos/${GITHUB_OWNER}/${GITHUB_APK_REPO}/releases/tags/dev-uploads`);
+    if (rel.status === 404) {
+      rel = await ghApi(`/repos/${GITHUB_OWNER}/${GITHUB_APK_REPO}/releases`, {
+        method: "POST",
+        body: { tag_name: "dev-uploads", name: "Developer uploads", body: "APK files uploaded by Senori developers for review." },
+      });
+    }
+    if (!rel.ok || !rel.json || !rel.json.id) throw new Error("GitHub release failed (HTTP " + rel.status + ")");
+    const up = await fetch(
+      `https://uploads.github.com/repos/${GITHUB_OWNER}/${GITHUB_APK_REPO}/releases/${rel.json.id}/assets?name=${encodeURIComponent(uniq)}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + GITHUB_TOKEN,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "murshid-store-backend",
+          "Content-Type": "application/vnd.android.package-archive",
+          "Content-Length": String(size),
+        },
+        body: fs.createReadStream(filePath),
+        duplex: "half",
+      },
+    );
+    const j = await up.json().catch(() => null);
+    if (!up.ok || !j || !j.browser_download_url) throw new Error("GitHub asset upload failed (HTTP " + up.status + ")");
+    return j.browser_download_url;
+  }
+  const repoPath = "developer-uploads/" + uniq;
+  const content = fs.readFileSync(filePath).toString("base64");
+  const put = await ghApi(`/repos/${GITHUB_OWNER}/${GITHUB_APK_REPO}/contents/${repoPath}`, {
+    method: "PUT",
+    body: { message: "Developer upload: " + uniq, content },
+  });
+  if (!put.ok) throw new Error("GitHub file upload failed (HTTP " + put.status + ")");
+  return `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_APK_REPO}/main/${repoPath}`;
+}
+app.get("/api/developer/upload-status", rateLimit(60), (req, res) => {
+  res.json({ configured: Boolean(GITHUB_TOKEN), limits_mb: { apk: 200, icon: 5, preview: 10 }, chunk_mb: 8 });
+});
+app.post("/api/developer/upload/start", rateLimit(60), async (req, res) => {
+  const auth = await verifyAnyUser(req);
+  if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
+  if (!GITHUB_TOKEN) return res.status(503).json({ error: "File upload is not set up on the server yet. Please tell the store owner." });
+  const b = req.body || {};
+  const kind = str(b.kind, 20);
+  const size = Number(b.size) || 0;
+  const filename = devSanitizeName(str(b.filename, 120));
+  if (!DEV_UPLOAD_LIMITS[kind]) return res.status(400).json({ error: "Unknown file type." });
+  if (!size || size > DEV_UPLOAD_LIMITS[kind])
+    return res.status(400).json({ error: "File too large. Limit for " + kind + " is " + Math.round(DEV_UPLOAD_LIMITS[kind] / 1048576) + " MB." });
+  if (kind === "apk" && !/\.apk$/i.test(filename)) return res.status(400).json({ error: "Please choose an .apk file." });
+  if (kind !== "apk" && !/\.(png|jpe?g|webp)$/i.test(filename)) return res.status(400).json({ error: "Please choose a PNG, JPG or WebP image." });
+  for (const [id, u] of devUploads) if (Date.now() - u.created > 3600000) { try { fs.unlinkSync(u.path); } catch (e) {} devUploads.delete(id); }
+  const id = crypto.randomUUID();
+  const tmp = path.join(os.tmpdir(), "devup-" + id);
+  fs.writeFileSync(tmp, "");
+  devUploads.set(id, { email: auth.email, kind, filename, size, received: 0, path: tmp, created: Date.now() });
+  res.json({ ok: true, upload_id: id, chunk_size: DEV_CHUNK });
+});
+app.post("/api/developer/upload/chunk", rateLimit(900), express.raw({ type: "*/*", limit: "9mb" }), async (req, res) => {
+  const auth = await verifyAnyUser(req);
+  if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
+  const u = devUploads.get(str(req.query.id, 80));
+  if (!u || u.email !== auth.email) return res.status(404).json({ error: "Upload session not found. Please start again." });
+  const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  if (!buf.length) return res.status(400).json({ error: "Empty chunk." });
+  if (u.received + buf.length > u.size) return res.status(400).json({ error: "File bigger than declared size." });
+  fs.appendFileSync(u.path, buf);
+  u.received += buf.length;
+  res.json({ ok: true, received: u.received, size: u.size });
+});
+app.post("/api/developer/upload/finish", rateLimit(60), async (req, res) => {
+  const auth = await verifyAnyUser(req);
+  if (!auth.ok) return res.status(auth.status).json({ error: auth.error });
+  const id = str((req.body || {}).upload_id, 80);
+  const u = devUploads.get(id);
+  if (!u || u.email !== auth.email) return res.status(404).json({ error: "Upload session not found. Please start again." });
+  devUploads.delete(id);
+  try {
+    if (u.received !== u.size) return res.status(400).json({ error: "Upload incomplete (" + u.received + "/" + u.size + " bytes). Please try again." });
+    const head = Buffer.alloc(12);
+    const fd = fs.openSync(u.path, "r"); fs.readSync(fd, head, 0, 12, 0); fs.closeSync(fd);
+    if (u.kind === "apk" && !(head[0] === 0x50 && head[1] === 0x4b))
+      return res.status(400).json({ error: "That file is not a real APK." });
+    if (u.kind !== "apk") {
+      const png = head[0] === 0x89 && head[1] === 0x50;
+      const jpg = head[0] === 0xff && head[1] === 0xd8;
+      const webp = head.toString("ascii", 0, 4) === "RIFF" && head.toString("ascii", 8, 12) === "WEBP";
+      if (!png && !jpg && !webp) return res.status(400).json({ error: "That file is not a real PNG/JPG/WebP image." });
+    }
+    const url = await ghUploadToGitHub(u.kind, u.path, u.filename, u.size);
+    res.json({ ok: true, url, size: u.size });
+  } catch (e) {
+    console.error("dev upload finish error:", e.message);
+    res.status(502).json({ error: "Upload to storage failed. Please try again." });
+  } finally {
+    try { fs.unlinkSync(u.path); } catch (e) {}
+  }
+});
+function devUploadedUrl(v, kind) {
+  const u = str(v, 600);
+  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (kind === "apk")
+    return new RegExp("^https://github\\.com/" + esc(GITHUB_OWNER) + "/" + esc(GITHUB_APK_REPO) + "/releases/download/dev-uploads/[^\\s]+$").test(u) ? u : "";
+  return new RegExp("^https://raw\\.githubusercontent\\.com/" + esc(GITHUB_OWNER) + "/" + esc(GITHUB_APK_REPO) + "/main/developer-uploads/[^\\s]+$").test(u) ? u : "";
+}
 app.post("/api/developer/submit", rateLimit(20), async (req,res)=>{
   const auth=await verifyAnyUser(req);
   if(!auth.ok) return res.status(auth.status).json({error:auth.error});
@@ -643,14 +790,15 @@ app.post("/api/developer/submit", rateLimit(20), async (req,res)=>{
     name:str(b.name,80), package_name:str(b.package_name,200), version:str(b.version,40),
     category:DEV_CATEGORIES.includes(str(b.category,40))?str(b.category,40):"Other",
     description:str(b.description,800), size_text:str(b.size_text,30),
-    icon_url:devUrl(b.icon_url), apk_url:devUrl(b.apk_url),
-    screenshots:Array.isArray(b.screenshots)?b.screenshots.map(devUrl).filter(Boolean).slice(0,3):[],
+    version_code:Math.max(0,Math.floor(Number(b.version_code)||0)),
+    icon_url:devUploadedUrl(b.icon_url,"icon"), apk_url:devUploadedUrl(b.apk_url,"apk"),
+    screenshots:Array.isArray(b.screenshots)?b.screenshots.map(x=>devUploadedUrl(x,"preview")).filter(Boolean).slice(0,5):[],
   };
   if(!sub.name) return res.status(400).json({error:"App name is required."});
   if(!/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(sub.package_name))
     return res.status(400).json({error:"Package name looks wrong (example: com.yourname.app)."});
   if(!sub.version) return res.status(400).json({error:"Version is required."});
-  if(!sub.apk_url) return res.status(400).json({error:"APK download link (https) is required."});
+  if(!sub.apk_url) return res.status(400).json({error:"Please upload the APK file directly — download links are not accepted."});
   if(!sub.description) return res.status(400).json({error:"Description is required."});
   try{
     await sb("store_reports",{method:"POST",body:{
@@ -684,7 +832,7 @@ app.post("/api/developer/approve", rateLimit(30), async (req,res)=>{
     if(sub.status==="approved") return res.json({ok:true,status:"approved",app_id:sub.app_id||null});
     if(sub.status==="rejected") return res.status(409).json({error:"This submission was already rejected."});
     await sb("store_apps",{method:"POST",body:{
-      name:sub.name, package_name:sub.package_name, version:sub.version, version_code:0,
+      name:sub.name, package_name:sub.package_name, version:sub.version, version_code:sub.version_code||0,
       size_text:sub.size_text||"", category:sub.category, description:sub.description,
       policy_text:"", icon_url:sub.icon_url||"", apk_url:sub.apk_url, published:true,
     }});
