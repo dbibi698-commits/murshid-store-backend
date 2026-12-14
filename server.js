@@ -128,10 +128,18 @@ app.get("/health", (req, res) => res.json({ ok: true, service: "murshid-store-ba
 app.get("/api/apps", rateLimit(120), async (req, res) => {
   try {
     const id = str(req.query.id, 40);
-    const path = id
-      ? "store_apps?select=*&id=eq." + encodeURIComponent(id) + "&published=eq.true&limit=1"
-      : "store_apps?select=*&published=eq.true&order=created_at.desc&limit=10000";
-    const rows = await sb(path);
+    if (id) {
+      const rows = await sb("store_apps?select=*&id=eq." + encodeURIComponent(id) + "&published=eq.true&limit=1");
+      return res.json(Array.isArray(rows) ? rows : []);
+    }
+    // PostgREST caps one response at 1000 rows: page through all apps.
+    let rows = [];
+    for (let offset = 0; offset < 20000; offset += 1000) {
+      const page = await sb("store_apps?select=*&published=eq.true&order=id.asc&limit=1000&offset=" + offset);
+      if (!Array.isArray(page) || !page.length) break;
+      rows = rows.concat(page);
+      if (page.length < 1000) break;
+    }
     res.json(Array.isArray(rows) ? rows : []);
   } catch (e) { return dbError(res, e); }
 });
